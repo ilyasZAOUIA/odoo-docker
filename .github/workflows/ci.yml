@@ -43,6 +43,14 @@ jobs:
       - name: Run install.sh (clones this commit, generates .env, starts the stack)
         run: bash install.sh
 
+      - name: Generated passwords are 24 characters
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: |
+          for k in POSTGRES_PASSWORD ODOO_ADMIN_PASSWORD; do
+            v=$(grep "^$k=" .env | cut -d= -f2)
+            test ${#v} -eq 24 || { echo "$k has ${#v} characters"; exit 1; }
+          done
+
       - name: Containers are healthy
         working-directory: ${{ env.ODOO_DOCKER_DIR }}
         run: |

@@ -21,6 +21,7 @@ readonly RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m'
 readonly BLUE='\033[0;34m' CYAN='\033[0;36m' BOLD='\033[1m' NC='\033[0m'
 
 PKG_MANAGER=""
+SUDO_KEEPALIVE_PID=""
 
 log_info()  { echo -e "${GREEN}  ✔  $1${NC}"; }
 log_warn()  { echo -e "${YELLOW}  ⚠  $1${NC}"; }
@@ -28,7 +29,8 @@ log_error() { echo -e "${RED}  ✖  $1${NC}" >&2; }
 log_step()  { echo -e "\n${BOLD}${BLUE}━━━  $1${NC}"; }
 fail()      { log_error "$1"; exit 1; }
 command_exists() { command -v "$1" &>/dev/null; }
-generate_password() { head -c 64 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24; }
+# 256 random bytes leave ~62 alphanumeric characters, so 24 are always available.
+generate_password() { head -c 256 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24; }
 
 # -----------------------------------------------------------------------------
 check_prerequisites() {
@@ -41,8 +43,8 @@ check_prerequisites() {
     sudo -v || fail "Impossible d'obtenir les droits sudo."
     # Keep the sudo ticket alive for the whole run (default timeout is 15 min).
     ( while true; do sudo -n true; sleep 50; done ) 2>/dev/null &
-    local keepalive_pid=$!
-    trap 'kill "${keepalive_pid}" 2>/dev/null || true' EXIT
+    SUDO_KEEPALIVE_PID=$!
+    trap 'kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true' EXIT
 
     case "$(uname -m)" in
         x86_64|amd64|aarch64|arm64) log_info "Architecture : $(uname -m)" ;;
