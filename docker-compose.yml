@@ -1,10 +1,16 @@
+name: odoo-docker
+
 networks:
   odoo-net:
     driver: bridge
 
+# Fixed volume names so backup.sh / restore.sh can mount them directly,
+# whatever the project folder is called.
 volumes:
   odoo-db-data:
+    name: odoo-db-data
   odoo-filestore:
+    name: odoo-filestore
 
 services:
 
@@ -35,11 +41,13 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # The official image turns these into --db_host/--db_port/--db_user/--db_password.
+    # config/odoo.conf has no db_* keys, otherwise they would override these values.
     environment:
-      HOST: ${ODOO_DB_HOST}
-      PORT: ${ODOO_DB_PORT}
-      USER: ${ODOO_DB_USER}
-      PASSWORD: ${ODOO_DB_PASSWORD}
+      HOST: db
+      PORT: 5432
+      USER: ${POSTGRES_USER}
+      PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - odoo-filestore:/var/lib/odoo
       - ./config/odoo.conf:/etc/odoo/odoo.conf:ro
@@ -48,3 +56,9 @@ services:
       - "${ODOO_PORT}:8069"
     networks:
       - odoo-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8069/web/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s

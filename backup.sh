@@ -1,48 +1,42 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Back up every PostgreSQL database and the Odoo filestore into ./backups.
+# Keeps the 7 most recent backups of each kind.
 set -euo pipefail
+cd "$(dirname "$0")"
 
-# ─── Configuration ────────────────────────────────────────────
 BACKUP_DIR="./backups"
+KEEP=7
 DATE=$(date +%Y%m%d_%H%M%S)
 DB_CONTAINER="odoo-db"
-DB_USER="${POSTGRES_USER:-odoo}"
-DB_NAME="${POSTGRES_DB:-postgres}"
+FILESTORE_VOLUME="odoo-filestore"
 
-# ─── Couleurs pour les logs ───────────────────────────────────
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
-
+GREEN='\033[0;32m'; RED='\033[0;31m'; NC='\033[0m'
 log()  { echo -e "${GREEN}[$(date +%H:%M:%S)] ✔ $1${NC}"; }
-warn() { echo -e "${YELLOW}[$(date +%H:%M:%S)] ⚠ $1${NC}"; }
-fail() { echo -e "${RED}[$(date +%H:%M:%S)] ✖ $1${NC}"; exit 1; }
+fail() { echo -e "${RED}[$(date +%H:%M:%S)] ✖ $1${NC}" >&2; exit 1; }
 
-# ─── Vérifications ───────────────────────────────────────────
-[ -f .env ] && source .env || fail "Fichier .env introuvable"
+[[ -f .env ]] || fail "Fichier .env introuvable."
+# shellcheck source=/dev/null
+source .env
 mkdir -p "${BACKUP_DIR}"
 
-# ─── Sauvegarde PostgreSQL ───────────────────────────────────
-log "Sauvegarde de la base de données..."
-docker exec "${DB_CONTAINER}" \
-  pg_dumpall -U "${DB_USER}" \
-  | gzip > "${BACKUP_DIR}/db_${DATE}.sql.gz" \
-  || fail "Échec de la sauvegarde PostgreSQL"
-log "Base sauvegardée : db_${DATE}.sql.gz"
+log "Sauvegarde de PostgreSQL..."
+docker exec "${DB_CONTAINER}" pg_dumpall --clean --if-exists -U "${POSTGRES_USER}" \
+    | gzip > "${BACKUP_DIR}/db_${DATE}.sql.gz" \
+    || fail "Échec de la sauvegarde PostgreSQL."
+log "Base sauvegardée : ${BACKUP_DIR}/db_${DATE}.sql.gz"
 
-# ─── Sauvegarde du filestore ─────────────────────────────────
 log "Sauvegarde du filestore..."
 docker run --rm \
-  -v odoo-filestore:/data \
-  -v "$(pwd)/${BACKUP_DIR}":/backup \
-  alpine \
-  tar czf "/backup/filestore_${DATE}.tar.gz" -C /data . \
-  || fail "Échec de la sauvegarde filestore"
-log "Filestore sauvegardé : filestore_${DATE}.tar.gz"
+    -v "${FILESTORE_VOLUME}:/data:ro" \
+    -v "$(pwd)/${BACKUP_DIR#./}:/backup" \
+    alpine tar czf "/backup/filestore_${DATE}.tar.gz" -C /data . \
+    || fail "Échec de la sauvegarde du filestore."
+log "Filestore sauvegardé : ${BACKUP_DIR}/filestore_${DATE}.tar.gz"
 
-# ─── Nettoyage (garder les 7 derniers backups) ───────────────
-log "Nettoyage des anciens backups..."
-ls -t "${BACKUP_DIR}"/db_*.sql.gz 2>/dev/null | tail -n +8 | xargs -r rm
-ls -t "${BACKUP_DIR}"/filestore_*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm
+log "Rotation : conservation des ${KEEP} dernières sauvegardes..."
+for pattern in 'db_*.sql.gz' 'filestore_*.tar.gz'; do
+    find "${BACKUP_DIR}" -maxdepth 1 -name "${pattern}" -printf '%T@ %p\n' \
+        | sort -rn | tail -n +$((KEEP + 1)) | cut -d' ' -f2- | xargs -r rm --
+done
 
-log "Sauvegarde terminée avec succès."
+log "Sauvegarde terminée."
