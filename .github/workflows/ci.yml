@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (shellcheck, compose)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck install.sh backup.sh restore.sh scripts/*.sh
+
+      - name: docker compose config
+        run: |
+          cp .env.example .env
+          sed -i 's/CHANGE_ME/ci0test0password/' .env
+          docker compose config --quiet
+
+  install-and-restore:
+    name: Install from scratch + backup/restore round-trip
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ODOO_DOCKER_REPO: ${{ github.workspace }}
+      ODOO_DOCKER_DIR: ${{ github.workspace }}/../odoo-install
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run install.sh (clones this commit, generates .env, starts the stack)
+        run: bash install.sh
+
+      - name: Generated passwords are 24 characters
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: |
+          for k in POSTGRES_PASSWORD ODOO_ADMIN_PASSWORD; do
+            v=$(grep "^$k=" .env | cut -d= -f2)
+            test ${#v} -eq 24 || { echo "$k has ${#v} characters"; exit 1; }
+          done
+
+      - name: Containers are healthy
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: |
+          docker compose ps
+          for s in odoo-db odoo-app; do
+            test "$(docker inspect -f '{{.State.Health.Status}}' "$s")" = healthy \
+              || { echo "$s is not healthy"; docker compose logs; exit 1; }
+          done
+
+      - name: Create an Odoo database
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: |
+          # exec bypasses the image entrypoint, so pass the DB connection explicitly.
+          docker compose exec -T odoo sh -c 'odoo --db_host="$HOST" --db_port="$PORT" \
+            --db_user="$USER" --db_password="$PASSWORD" -d citest -i base \
+            --without-demo=all --stop-after-init --http-port=8070'
+          docker compose exec -T odoo sh -c 'echo ci-marker > /var/lib/odoo/ci-marker.txt'
+
+      - name: Backup
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: |
+          ./backup.sh
+          ls -l backups/
+          tar tzf backups/filestore_*.tar.gz | grep -q 'ci-marker.txt' \
+            || { echo "filestore backup does not contain the marker file"; exit 1; }
+
+      - name: Destroy the data
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: |
+          set -a; source .env; set +a
+          docker compose stop odoo
+          docker exec odoo-db dropdb -U "$POSTGRES_USER" citest
+          docker run --rm -v odoo-filestore:/data alpine sh -c 'find /data -mindepth 1 -delete'
+          docker compose start odoo
+
+      - name: Restore
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: ./restore.sh backups/db_*.sql.gz backups/filestore_*.tar.gz --yes
+
+      - name: Data is back
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: |
+          set -a; source .env; set +a
+          n=$(docker exec odoo-db psql -U "$POSTGRES_USER" -d citest -tAc "select count(*) from res_users where login='admin'")
+          test "$n" = 1 || { echo "database citest not restored"; exit 1; }
+          docker compose exec -T odoo cat /var/lib/odoo/ci-marker.txt | grep -q ci-marker
+          for _ in $(seq 1 24); do
+            curl -fsS http://localhost:8069/web/health && exit 0
+            sleep 5
+          done
+          echo "Odoo did not come back after restore"; docker compose logs odoo; exit 1
+
+      - name: Logs on failure
+        if: failure()
+        working-directory: ${{ env.ODOO_DOCKER_DIR }}
+        run: docker compose logs --tail=200
